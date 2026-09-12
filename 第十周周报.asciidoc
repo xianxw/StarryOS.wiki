@@ -1,0 +1,94 @@
+# SDMMC 周报（2026-09-12）
+
+## 一、本周成果总结
+
+本周完成了块设备运行时协程异步化的整理、提交、审核和正式合并。至此块设备运行时的 admission 等待、CPU submission channel 背压等待和单请求 completion 等待都成为真正的 Rust `Future` 挂起点：任务在这些位置返回 `Poll::Pending` 并由状态发布者唤醒，不再阻塞任务上下文，且不依赖 axtask executor，可由任意满足任务上下文约束的 executor 复用。
+
+- PR：[#2349](https://github.com/rcore-os/tgoskits/pull/2349) `feat(ax-fs-ng): add async block request runtime`
+- 合入提交：`ac8eaf7bb71e83623887cee88e0745af9e5b4bd5`（2026-09-09 合入 `dev`）
+- 分支提交：`df2cb3698`（异步块请求运行时）、`d773f7693`（同步/异步 completion 等待对比测试）、`4ec39b889`（StarryOS 异步块运行时 axtest）
+- 变更规模：19 个文件，+2969 / -127 行
+- 持续集成：35 项检查全部通过
+- VisionFive2 真板测试：`AXTEST_SUMMARY pass=174 fail=0 skip=0 total=174`，`AXTEST_SUITE_OK`
+
+## 二、本周具体工作
+
+### 1. 完成异步提交与单请求 completion 等待实现
+
+在上周已完成但未提交的单请求 completion Future 基础上，本周补齐了完整的异步提交路径并整理提交：
+
+- 新增 `BlockDeviceHandle::submit_owned_async()` 统一入口：选定并固定一个 `CpuSubmissionChannel`，读取有效 `QueueInfo` 并执行 `validate_owned_request()`，等待 admission、建立 completion pair，最后将拥有 DMA 所有权的 `Submission` 入队并返回 `CompletionSubscription`。
+- admission 等待复用 `LifecycleGateState` 的 `try_admit_data()` / `try_admit_flush()`，采用 register-before-check 顺序，覆盖"发布发生在首次检查前"和"发布发生在登记与检查之间"两种竞态；`AdmissionPermit` 在入队前被取消时通过 `Drop` 回滚 gate，入队成功后调用 `commit_enqueued()` 避免重复回滚。
+- `BoundedChannel` 增加 `listen_for_space()` 和异步 capacity waiter：channel 满载时 Future 挂起，接收、关闭或退休时唤醒全部等待者；channel 关闭后按当前生命周期阶段返回 `Retry` 或 `Io`。
+- `CompletionCell` 包含 `CompletionState`、每 cell 一个 `AtomicWaker` 和共享 `CompletionBarrier`；`recv_async()` 使用 `poll_fn` 先注册 Waker 再在 cell 锁内复查并取出结果；publisher 在锁内发布 result，释放锁后才执行 Waker wake，避免锁内重入。
+- 取消语义明确：Future 取消只回滚尚未入队的 admission；已入队 I/O 不因 completion receiver drop 被取消，DMA 只在硬件完成或安全拒绝路径释放。
+- 保留 sticky CPU submission channel：Future 跨 CPU resume 后仍使用首次 poll 选定的 channel，不改变提交目标。
+
+### 2. 重写等待层，移除 `event-listener::Event`
+
+`event-listener::Event` 已从 `ax-fs-ng` 块设备运行时移除，替换为 `waiters.rs` 中的 `AsyncWaiters` 一次性 waiter registry：
+
+- registry 锁只保护 waiter 集合的登记、摘取和移除；每个 waiter 独立保存 `notified: AtomicBool` 和 `AtomicWaker`。
+- 通知流程先用 `mem::take()` 在 registry 锁内摘取 waiter 集合，再在锁外发布 `notified` 并调用 `wake()`；Future drop 先从 registry 移除，再在锁外执行 `AtomicWaker::take()`。
+- 这样做的根因是：旧 Event 的 no-std 实现可能在内部自旋锁持有期间调用 Waker，而 ax-task Waker 可能在 `wake()` 返回前触发同核调度，导致被唤醒 Future 重入 poll 或 drop 时与 Event 内部锁互相等待。新 registry 把集合锁和 Waker 调用明确分离，保留无害 stale wake，同时消除锁内重入风险。
+
+### 3. 保持 PR3 生命周期与资源所有权约束
+
+异步 Future 只改变等待方式，不改变 PR3 建立的资源生命周期：
+
+- controller thread 仍是 Ready 资源的唯一发布者，`LifecycleGateState` 和 `DevicePhase` 仍是 phase、admission、发布和 teardown 的线性化基础。
+- Runtime 锁内不执行 Waker wake、controller callback、join、IRQ synchronize、channel close 或可能拥有 DMA/硬件资源的析构。
+- 同步 API（`recv()`、`CompletionGroup::recv()`、同步 `send()`）行为不变；运行时同时保留同步与异步 API，顶层 VFS 当前仍调用同步 API。
+
+### 4. 补充确定性测试
+
+围绕异步路径新增 host 确定性测试（约 1280 行新增交错测试），覆盖：
+
+- completion 在首次 poll 前发布、Waker 注册与 result 复查之间发布、重复 poll 替换旧 Waker；
+- publisher 在锁外调用 Waker、receiver cancel 与 publisher 并发释放 DMA、sender drop 后 pending Future 清理 Waker、Future drop 后的 stale wake；
+- admission 和 channel capacity 的注册前/注册后发布与重复 poll、NOWAIT 不进入阻塞等待、channel close 唤醒全部异步等待者；
+- Future cancel 回滚 admission 但不取消已入队 submission、sticky channel、单硬件 inflight slot、teardown 错误与 DMA 归还。
+
+所有测试使用 barrier、hook 和显式状态机构造确定性竞态，不使用 sleep 或时间窗口。同时将新增测试接入 `scripts/axbuild/src/test/std.rs` 的测试发现链路，确保通过项目测试入口发现和执行。
+
+### 5. 新增 StarryOS axtest 并完成 VisionFive2 真板验证
+
+- StarryOS `axtest_kernel` 新增 `block_runtime_async_double_read` 用例：在同一任务中交替 poll 两个单块读取 Future，验证两个请求均通过 `submit_owned_async()` 提交、经 `recv_async()` 等待完成、第二个 Future 可在第一个 Pending 时继续推进，并检查成功状态、单逻辑块大小 DMA 和不同 request id。用例使用显式一次性让出状态机，不依赖 sleep 或硬件延迟窗口。
+- 在 VisionFive2 星光 2 开发板上通过真实 `starfive-jh7110-dwmmc` SD 卡块设备运行 `axtest_kernel`，确认真实 DMA、hctx、IRQ 和 completion 链路闭合：
+
+```text
+axtest_kernel::block_runtime_axtest
+block_runtime_async_double_read
+selected root device: disk0 raw device
+
+AXTEST_SUMMARY pass=174 fail=0 skip=0 total=174
+AXTEST_SUITE_OK
+```
+
+## 三、验证结果
+
+| 命令 / 项目 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo xtask clippy --package ax-fs-ng` | 6 个 profile 全部通过 |
+| `cargo xtask clippy --package rdif-block` | 通过 |
+| `cargo xtask test --since upstream/dev` | 52 个标准库包通过，异步测试被综合 host-test profile 发现并执行 |
+| `cargo xtask test` | 异步相关测试通过；整体失败项均来自沙箱网络或宿主权限（host HTTP/socket、QEMU），无一项指向块设备异步测试 |
+| GitHub 持续集成 | 35 项检查全部通过 |
+| VisionFive2 真板 `axtest_kernel` | 174/174 通过，含 `block_runtime_async_double_read` |
+
+## 四、当前状态
+
+| 项目 | 状态 |
+| --- | --- |
+| PR2 | 已合入 `#2135`（`f96452ce8`） |
+| PR3 | 已合入 `#2256`（`36bb8c6daf8dccf94493f15807a0817f3aecea2c`） |
+| 异步块设备运行时 | 已合入 `#2349`（`ac8eaf7bb`），2026-09-09 |
+| QEMU 及其他平台验证 | 待按各自环境单独验证 |
+| 性能基准测试 | 尚未建立，无吞吐、延迟和 CPU 占用的前后对比数据 |
+
+## 五、下周计划
+
+1. 建立块设备运行时性能基准测试：固定介质、请求数量、队列深度和统计方法，对异步提交/等待路径与同步路径的开销进行对比测量；
+2. 在星光 2 真板上执行性能测试并整理数据，明确协程异步化在当前 `max_inflight=1` 约束下的实际收益与额外开销；
+3. 保持同步路径和已合入的生命周期约束不回归，并根据性能测试结果评估运行时实现是否需要调整。
